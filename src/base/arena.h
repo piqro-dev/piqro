@@ -25,7 +25,8 @@ static inline void* _arena_push(Arena* arena, size_t size, size_t align)
 {
 	size_t offset = __builtin_align_up(arena->offset, align);
 	
-	ASSERT(offset + size < arena->capacity);
+	// written so a huge size cannot wrap around and pass
+	ASSERT(offset < arena->capacity && size < arena->capacity - offset);
 
 	arena->offset = offset + size;
 

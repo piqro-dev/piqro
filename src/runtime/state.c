@@ -9,7 +9,7 @@ static RT_State* state;
 		\
 		char out[1024]; \
 		\
-		sprintf(out, "%.*s\n", s_fmt(pq_value_as_string(scratch.arena, pq_vm_get_local(vm, 0)))); \
+		snprintf(out, sizeof(out), "%.*s\n", s_fmt(pq_value_as_string(scratch.arena, pq_vm_get_local(vm, 0)))); \
 		\
 		rt_print(out); \
 		\

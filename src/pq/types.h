@@ -32,6 +32,7 @@ struct PQ_Value
 		{
 			struct PQ_Value* elements;
 			uint16_t count; // immutable
+			uint16_t depth; // call depth it was made at; it is freed when that call returns
 		} a;
 	};
 };
@@ -175,12 +176,12 @@ static inline PQ_Value pq_value_bw_xor(PQ_Value l, PQ_Value r)
 
 static inline PQ_Value pq_value_bw_left_shift(PQ_Value l, PQ_Value r)
 {
-	return pq_value_number((float)((uint32_t)pq_value_as_number(l) << (uint32_t)pq_value_as_number(r)));
+	return pq_value_number((float)((uint32_t)pq_value_as_number(l) << ((uint32_t)pq_value_as_number(r) & 31)));
 }
 
 static inline PQ_Value pq_value_bw_right_shift(PQ_Value l, PQ_Value r)
 {
-	return pq_value_number((float)((uint32_t)pq_value_as_number(l) >> (uint32_t)pq_value_as_number(r)));
+	return pq_value_number((float)((uint32_t)pq_value_as_number(l) >> ((uint32_t)pq_value_as_number(r) & 31)));
 }
 
 #undef OP

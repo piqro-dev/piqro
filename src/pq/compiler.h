@@ -84,6 +84,13 @@ struct PQ_Compiler
 
 	uint16_t line;
 	uint16_t idx;
+
+	// set by the first error; every loop stops on it, so a broken program cannot spin or run off a table
+	bool halt;
+
+	// recursion depth and total parse steps, see enter() in compiler.c
+	uint16_t depth;
+	uint32_t work;
 };
 
 void pq_compiler_init(PQ_Compiler* c, Arena* arena, String source, PQ_CompilerErrorFn error);

@@ -85,6 +85,11 @@ static inline float str_as_number(String s)
 {
 	char out[2048];
 
+	if (s.length >= sizeof(out))
+	{
+		return 0.0f;
+	}
+
 	for (size_t i = 0; i < s.length; i++)
 	{
 		out[i] = s.buffer[i];
@@ -128,7 +133,7 @@ static inline bool str_equals(String l, String r)
 
 static inline void str_remove_at(String* s, size_t idx)
 {
-	__builtin_memmove(s->buffer + idx, s->buffer + idx + 1, s->length - idx);
+	__builtin_memmove(s->buffer + idx, s->buffer + idx + 1, s->length - idx - 1);
 	s->length--;	
 }
 

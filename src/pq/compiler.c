@@ -1,13 +1,26 @@
 #include <pq/compiler.h>
 
-#define C_ERROR(...) \
-	do \
-	{ \
-		char what[2048]; \
-		sprintf(what, __VA_ARGS__); \
-		\
-		c->error(c->line, what); \
-	} while (0);
+// only the first error is reported; it stops the compiler (see `halt`)
+static void c_report(PQ_Compiler* c, const char* fmt, ...)
+{
+	if (c->halt)
+	{
+		return;
+	}
+
+	char what[2048];
+
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(what, sizeof(what), fmt, args);
+	va_end(args);
+
+	c->halt = true;
+	c->error(c->line, what);
+}
+
+#define C_ERROR(...) c_report(c, __VA_ARGS__);
 
 //
 // tokenization
@@ -27,11 +40,23 @@ static char peek_char(PQ_Compiler* c, int16_t offset)
 
 static char eat_char(PQ_Compiler* c)
 {
+	if (c->idx >= c->source.length)
+	{
+		return 0;
+	}
+
 	return c->source.buffer[c->idx++];
 }
 
 static void push_token(PQ_Compiler* c, PQ_Token t)
 {
+	if (c->token_count >= PQ_MAX_TOKENS)
+	{
+		C_ERROR("Program has too many tokens");
+
+		return;
+	}
+
 	c->tokens[c->token_count++] = t;
 }
 
@@ -177,6 +202,7 @@ static PQ_Token parse_string(PQ_Compiler* c)
 		if (!peek_char(c, 0) || peek_char(c, 0) == '\n')
 		{
 			C_ERROR("Expected `'` to close string literal");
+			break;
 		}
 
 		eat_char(c);
@@ -193,7 +219,7 @@ static void tokenize(PQ_Compiler* c)
 {
 	c->idx = 0;
 
-	while (c->idx < c->source.length)
+	while (!c->halt && c->idx < c->source.length)
 	{
 		switch (peek_char(c, 0))
 		{
@@ -517,7 +543,7 @@ static void tokenize(PQ_Compiler* c)
 
 static PQ_Token peek_token(PQ_Compiler* c, int16_t offset)
 {
-	if (c->idx + offset > c->token_count) 
+	if (c->idx + offset < 0 || c->idx + offset >= c->token_count)
 	{ 
 		return (PQ_Token){ TOKEN_UNKNOWN }; 
 	} 
@@ -529,6 +555,12 @@ static PQ_Token peek_token(PQ_Compiler* c, int16_t offset)
 
 static PQ_Token eat_token(PQ_Compiler* c)
 {
+	// past the end there is nothing to eat; whatever expected a token reports an error and stops
+	if (c->idx >= c->token_count)
+	{
+		return (PQ_Token){ TOKEN_UNKNOWN };
+	}
+
 	PQ_Token t = c->tokens[c->idx++];
 
 	c->line = t.line;
@@ -548,8 +580,17 @@ static PQ_Token try_eat_token(PQ_Compiler* c, PQ_TokenType expected)
 	return eat_token(c);
 }
 
+// the table checks below return slot 0 when full: the error has stopped the compile, so its output is thrown away
+
 static PQ_Instruction* push_inst(PQ_Compiler* c, PQ_Instruction it)
 {
+	if (c->instruction_count >= PQ_MAX_INSTRUCTIONS)
+	{
+		C_ERROR("Program has too many instructions");
+
+		return &c->instructions[0];
+	}
+
 	c->instructions[c->instruction_count++] = it;
 
 	return &c->instructions[c->instruction_count - 1];
@@ -599,6 +640,13 @@ static PQ_Procedure* get_or_create_procedure(PQ_Compiler* c, String name)
 		}
 	}
 
+	if (c->procedure_count >= PQ_MAX_PROCEDURES)
+	{
+		C_ERROR("Program has too many procedures");
+
+		return &c->procedures[0];
+	}
+
 	PQ_Procedure* proc = &c->procedures[c->procedure_count++];
 	
 	proc->name = name;
@@ -627,6 +675,14 @@ static PQ_Variable* get_or_create_variable(PQ_Compiler* c, String name)
 
 	if (c->current_scope)
 	{
+		// all_local_count is a running total of the top-level locals, which the VM keeps all at once
+		if (c->local_count >= PQ_MAX_LOCALS || c->all_local_count >= PQ_MAX_LOCALS)
+		{
+			C_ERROR("Program has too many local variables");
+
+			return &c->locals[0];
+		}
+
 		PQ_Variable* var = &c->locals[c->local_count++];
 			
 		var->name = name;
@@ -642,6 +698,13 @@ static PQ_Variable* get_or_create_variable(PQ_Compiler* c, String name)
 	}
 	else
 	{
+		if (c->global_count >= PQ_MAX_GLOBALS)
+		{
+			C_ERROR("Program has too many global variables");
+
+			return &c->globals[0];
+		}
+
 		PQ_Variable* var = &c->globals[c->global_count++];
 		
 		var->name = name;
@@ -660,6 +723,13 @@ static uint16_t get_or_create_immediate(PQ_Compiler* c, PQ_Value v)
 		{
 			return i;
 		}
+	}
+
+	if (c->immediate_count >= PQ_MAX_IMMEDIATES)
+	{
+		C_ERROR("Program has too many different constants");
+
+		return 0;
 	}
 
 	c->immediates[c->immediate_count++] = v;
@@ -746,7 +816,7 @@ static void emit_procedure_expression(PQ_Compiler* c)
 	uint16_t arg_count = 0; 
 
 	// <expr>, <expr>...
-	while (peek_token(c, 0).type != TOKEN_CLOSE_PAREN)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_PAREN)
 	{
 		// check for (,<expr>
 		if (peek_token(c, -1).type == TOKEN_OPEN_PAREN && peek_token(c, 0).type == TOKEN_COMMA)
@@ -909,6 +979,9 @@ static void emit_string_expression(PQ_Compiler* c)
 				case 't':  esc = '\t'; break;
 				case '\\': esc = '\\'; break;
 				case '\'': esc = '\''; break;
+
+				// it would write a 0 into the string, which ends it early in the program and misreads the rest
+				default: C_ERROR("Unknown escape sequence '\\%c' in string", s.buffer[i + 1]); break;
 			}
 
 			str_remove_at(&s, i);
@@ -1009,7 +1082,47 @@ static void emit_array_element_expression(PQ_Compiler* c)
 	}
 }
 
+// Every recursive step of the parser passes through here. Depth is bounded because each level uses native
+// stack (64 KB in the browser); total work is bounded because an element assignment parses its subscript
+// twice, so `a[a[a[...]=1]=1]=1` doubles the work per level without growing the program.
+static bool enter(PQ_Compiler* c)
+{
+	if (c->halt)
+	{
+		return false;
+	}
+
+	if (c->depth >= PQ_MAX_NESTING)
+	{
+		C_ERROR("Program is nested too deeply");
+
+		return false;
+	}
+
+	if (++c->work > 16 * PQ_MAX_TOKENS)
+	{
+		C_ERROR("Program is too complex");
+
+		return false;
+	}
+
+	c->depth++;
+
+	return true;
+}
+
+static void emit_expression_body(PQ_Compiler* c);
+
 static void emit_expression(PQ_Compiler* c)
+{
+	if (enter(c))
+	{
+		emit_expression_body(c);
+		c->depth--;
+	}
+}
+
+static void emit_expression_body(PQ_Compiler* c)
 {
 	PQ_Token expr = peek_token(c, 0);
 
@@ -1113,7 +1226,7 @@ static void emit_scope(PQ_Compiler* c)
 
 	begin_scope(c, &scope);
 
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1210,7 +1323,7 @@ static void emit_var_statement(PQ_Compiler* c)
 			try_eat_token(c, TOKEN_OPEN_BRACE);
 
 			// ...
-			while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+			while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 			{
 				// check for { ,<expr>
 				if (peek_token(c, -1).type == TOKEN_OPEN_BRACE && peek_token(c, 0).type == TOKEN_COMMA)
@@ -1326,7 +1439,7 @@ static void emit_define_statement(PQ_Compiler* c)
 	begin_scope(c, &proc->scope);
 
 	// <ident>, <ident>...
-	while (peek_token(c, 0).type != TOKEN_CLOSE_PAREN)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_PAREN)
 	{
 		// check for (,<ident>
 		if (peek_token(c, -1).type == TOKEN_OPEN_PAREN && peek_token(c, 0).type == TOKEN_COMMA)
@@ -1368,7 +1481,7 @@ static void emit_define_statement(PQ_Compiler* c)
 	try_eat_token(c, TOKEN_OPEN_BRACE);
 
 	// { ... }
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1476,7 +1589,7 @@ static void emit_repeat_statement(PQ_Compiler* c)
 
 	c->current_loop = &loop;
 
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1520,7 +1633,7 @@ static void emit_repeat_until_statement(PQ_Compiler* c)
 
 	c->current_loop = &loop;
 
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1555,7 +1668,7 @@ static void emit_forever_statement(PQ_Compiler* c)
 	c->current_loop = &loop;
 
 	// statements
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1600,7 +1713,7 @@ static void emit_if_statement(PQ_Compiler* c)
 	begin_scope(c, &scope);
 
 	// Statements
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1629,8 +1742,19 @@ static void emit_if_statement(PQ_Compiler* c)
 	}
 }
 
+static void emit_else_if_statement_body(PQ_Compiler* c);
+
+static void emit_else_if_statement(PQ_Compiler* c)
+{
+	if (enter(c))
+	{
+		emit_else_if_statement_body(c);
+		c->depth--;
+	}
+}
+
 // else if <expr> { ... }
-static void emit_else_if_statement(PQ_Compiler* c) 
+static void emit_else_if_statement_body(PQ_Compiler* c)
 {
 	// if the last block executes, this will skip this block.
 	PQ_Instruction* jump = push_inst(c, (PQ_Instruction){ INST_JUMP });
@@ -1657,7 +1781,7 @@ static void emit_else_if_statement(PQ_Compiler* c)
 	try_eat_token(c, TOKEN_OPEN_BRACE);
 
 	// Statements
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1705,7 +1829,7 @@ static void emit_else_statement(PQ_Compiler* c)
 	begin_scope(c, &scope);
 
 	// Statements
-	while (peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_BRACE)
 	{
 		emit_statement(c);
 	}
@@ -1760,7 +1884,7 @@ static void emit_foreign_define_statement(PQ_Compiler* c)
 	try_eat_token(c, TOKEN_OPEN_PAREN);
 
 	// <ident>, <ident>...
-	while (peek_token(c, 0).type != TOKEN_CLOSE_PAREN)
+	while (!c->halt && peek_token(c, 0).type != TOKEN_CLOSE_PAREN)
 	{
 		// Check for (,<ident>
 		if (peek_token(c, -1).type == TOKEN_OPEN_PAREN && peek_token(c, 0).type == TOKEN_COMMA)
@@ -1790,7 +1914,18 @@ static void emit_foreign_define_statement(PQ_Compiler* c)
 	try_eat_token(c, TOKEN_CLOSE_PAREN);
 }
 
+static void emit_statement_body(PQ_Compiler* c);
+
 static void emit_statement(PQ_Compiler* c)
+{
+	if (enter(c))
+	{
+		emit_statement_body(c);
+		c->depth--;
+	}
+}
+
+static void emit_statement_body(PQ_Compiler* c)
 {
 	switch (peek_token(c, 0).type)
 	{
@@ -1891,7 +2026,7 @@ static void generate(PQ_Compiler* c)
 {
 	c->idx = 0;
 
-	while (c->idx < c->token_count)
+	while (!c->halt && c->idx < c->token_count)
 	{
 		emit_statement(c);
 	}
@@ -1910,6 +2045,10 @@ void pq_compiler_init(PQ_Compiler* c, Arena* arena, String source, PQ_CompilerEr
 	c->source = source;
 
 	c->error = error;
+
+	c->halt = false;
+	c->depth = 0;
+	c->work = 0;
 
 	c->tokens = arena_push_array(c->arena, PQ_Token, PQ_MAX_TOKENS);
 	c->token_count = 0;
@@ -1941,8 +2080,16 @@ void pq_compiler_init(PQ_Compiler* c, Arena* arena, String source, PQ_CompilerEr
 // serialization
 //
 
+// past the limit nothing is written and size sticks at one over it, which pq_compile() reports
 static void write_to_blob(void* v, PQ_CompiledBlob* b, size_t type_size)
 {
+	if (b->size + type_size > PQ_MAX_BLOB_SIZE)
+	{
+		b->size = PQ_MAX_BLOB_SIZE + 1;
+
+		return;
+	}
+
 	__builtin_memcpy(b->buffer + b->size, v, type_size);
 	b->size += type_size;
 }
@@ -2058,15 +2205,35 @@ static void write_blob(PQ_Compiler* c, PQ_CompiledBlob* b)
 
 PQ_CompiledBlob pq_compile(PQ_Compiler* c)
 {
+	PQ_CompiledBlob b = {};
+
+	// positions in the source are 16 bits
+	if (c->source.length > UINT16_MAX)
+	{
+		C_ERROR("Program source is too long");
+
+		return b;
+	}
+
 	tokenize(c);
 	generate(c);
 
-	PQ_CompiledBlob b = {};
+	if (c->halt)
+	{
+		return b;
+	}
 
 	b.buffer = arena_push_array(c->arena, uint8_t, PQ_MAX_BLOB_SIZE);
 	b.size = 0;	
 
 	write_blob(c, &b);
+
+	if (b.size > PQ_MAX_BLOB_SIZE)
+	{
+		C_ERROR("Program is too big for one QR code (more than %d bytes)", PQ_MAX_BLOB_SIZE);
+
+		b.size = 0;
+	}
 
 	return b;
 }

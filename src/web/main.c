@@ -21,7 +21,7 @@ static void compiler_error_fn(uint16_t line, const char* what)
 
 	char details[1024] = {};
 
-	sprintf(details, "Compilation error: line %d: %s", line, what);
+	snprintf(details, sizeof(details), "Compilation error: line %d: %s", line, what);
 
 	__externref_t msg = js_obj();
 
@@ -42,7 +42,7 @@ static void vm_error_fn(const char* what)
 
 	char details[1024] = {};
 
-	sprintf(details, "Runtime error: %s", what);
+	snprintf(details, sizeof(details), "Runtime error: %s", what);
 
 	__externref_t msg = js_obj();
 
@@ -187,6 +187,15 @@ void compile_and_export(__externref_t e)
 	String source = {};
 
 	source.length = (size_t)js_get_int(e, "length");
+
+	// checked before the copy: a source of 4 MB or more would not fit in the compiler's arena
+	if (source.length > UINT16_MAX)
+	{
+		compiler_error_fn(1, "Program source is too long");
+
+		return;
+	}
+
 	source.buffer = arena_push_array(&compiler_arena, char, source.length);
 	
 	js_get_string(e, "source", source.buffer);
@@ -216,6 +225,8 @@ void compile_and_export(__externref_t e)
 
 void run_from_blob(__externref_t e)
 {
+	had_error = false;
+
 	arena_reset(&rt_arena);
 
 	RT_State rt = {};
@@ -253,6 +264,15 @@ void compile_and_run(__externref_t e)
 	String source = {};
 
 	source.length = (size_t)js_get_int(e, "length");
+
+	// checked before the copy: a source of 4 MB or more would not fit in the compiler's arena
+	if (source.length > UINT16_MAX)
+	{
+		compiler_error_fn(1, "Program source is too long");
+
+		return;
+	}
+
 	source.buffer = arena_push_array(&compiler_arena, char, source.length);
 	
 	js_get_string(e, "source", source.buffer);

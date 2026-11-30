@@ -34,6 +34,7 @@ set cli_libs= ^
 set web_flags=%common_flags% ^
 	-matomics ^
 	-mbulk-memory ^
+	-mnontrapping-fptoint ^
 	-Wno-incompatible-library-redeclaration ^
 	--target=wasm32 ^
 	-Xlinker --export-all ^

@@ -57,19 +57,20 @@ void rt_canvas_present(RT_Canvas* c)
 
 void rt_canvas_line(RT_Canvas* c, int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 {
-	int16_t dx = __builtin_abs(x1 - x0);
-	int16_t sx = x0 < x1 ? 1 : -1;
+	// 32 bits: with 16, a long line overflows these and the loop never reaches its end point
+	int32_t dx = __builtin_abs(x1 - x0);
+	int32_t sx = x0 < x1 ? 1 : -1;
 
-	int16_t dy = -__builtin_abs(y1 - y0);
-	int16_t sy = y0 < y1 ? 1 : -1;
+	int32_t dy = -__builtin_abs(y1 - y0);
+	int32_t sy = y0 < y1 ? 1 : -1;
 
-	int16_t error = dx + dy;
+	int32_t error = dx + dy;
 
 	for (;;) 
 	{
 		rt_canvas_put(c, x0, y0);
 
-		int16_t e2 = 2 * error;
+		int32_t e2 = 2 * error;
 	
 		if (e2 >= dy)
 		{
@@ -126,9 +127,15 @@ void rt_canvas_fill_rect(RT_Canvas* c, int16_t x, int16_t y, int16_t w, int16_t 
 
 		lcd_fill_rect(x, y, w, h, cc);
 	#else
-		for (int16_t i = x; i < x + w; i++) 
+		// clipped first: 16-bit counters wrapped past 32767 and never stopped
+		const int32_t x0 = x < 0 ? 0 : x;
+		const int32_t y0 = y < 0 ? 0 : y;
+		const int32_t x1 = x + w < c->width ? x + w : c->width;
+		const int32_t y1 = y + h < c->height ? y + h : c->height;
+
+		for (int32_t i = x0; i < x1; i++)
 		{
-			for (int16_t j = y; j < y + h; j++) 
+			for (int32_t j = y0; j < y1; j++)
 			{
 				rt_canvas_put(c, i, j);
 			}
@@ -242,6 +249,13 @@ void rt_canvas_text(RT_Canvas* c, int16_t x, int16_t y, int16_t s, String text)
 			px = 0;
 			py++;
 
+			continue;
+		}
+
+		// the font has 128 glyphs, and a byte above that is negative as a char
+		if ((uint8_t)text.buffer[i] >= 128)
+		{
+			px++;
 			continue;
 		}
 

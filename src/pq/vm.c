@@ -1,22 +1,100 @@
 #include <pq/vm.h>
 
+static void vm_report(PQ_VM* vm, const char* fmt, ...)
+{
+	char what[2048];
+
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(what, sizeof(what), fmt, args);
+	va_end(args);
+
+	vm->halt = true;
+	vm->error(what);
+}
+
+#define VM_REPORT(...) vm_report(vm, __VA_ARGS__)
+
+// stops the VM *and* leaves the current function, so a failed check never reaches the access it guards
 #define VM_ERROR(...) \
 	do \
 	{ \
-		char what[2048]; \
-		sprintf(what, __VA_ARGS__); \
-		vm->halt = true; \
-		vm->error(what); \
+		VM_REPORT(__VA_ARGS__); \
+		return; \
 	} while (0)
 
 //
 // serialization
 //
 
+// once loading has failed, every read leaves `out` untouched (zero), so the rest of the load reads nothing
 static void read_from_blob(PQ_VM* vm, const PQ_CompiledBlob* b, void* out, size_t type_size)
 {
+	if (vm->halt)
+	{
+		return;
+	}
+
+	if (vm->bp + type_size > b->size)
+	{
+		VM_ERROR("Unexpected end of program");
+	}
+
 	__builtin_memcpy(out, b->buffer + vm->bp, type_size);
 	vm->bp += type_size;
+}
+
+// a count from the program, refused above `max` so it can never outgrow the tables sized for it
+static uint16_t read_count(PQ_VM* vm, const PQ_CompiledBlob* b, uint16_t max)
+{
+	uint16_t n = 0;
+
+	read_from_blob(vm, b, &n, sizeof(uint16_t));
+
+	if (n > max)
+	{
+		VM_REPORT("Program has %d entries where at most %d fit", n, max);
+
+		return 0;
+	}
+
+	return n;
+}
+
+// a zero-terminated string, which must end inside the program
+static String read_string(PQ_VM* vm, const PQ_CompiledBlob* b)
+{
+	if (vm->halt)
+	{
+		return (String){};
+	}
+
+	uint16_t start = vm->bp;
+
+	while (vm->bp < b->size && b->buffer[vm->bp])
+	{
+		vm->bp++;
+	}
+
+	if (vm->bp >= b->size)
+	{
+		VM_REPORT("Unterminated string in program");
+
+		return (String){};
+	}
+
+	return str_copy_c_str_from_to(vm->arena, (char*)b->buffer, start, vm->bp++);
+}
+
+// a byte read straight into a bool is undefined unless it is 0 or 1
+static bool read_bool(PQ_VM* vm, const PQ_CompiledBlob* b)
+{
+	uint8_t v = 0;
+
+	read_from_blob(vm, b, &v, sizeof(uint8_t));
+
+	return v != 0;
 }
 
 static void read_magic(PQ_VM* vm, const PQ_CompiledBlob* b)
@@ -33,7 +111,7 @@ static void read_magic(PQ_VM* vm, const PQ_CompiledBlob* b)
 
 static void read_immediates(PQ_VM* vm, const PQ_CompiledBlob* b)
 {
-	read_from_blob(vm, b, &vm->immediate_count, sizeof(uint16_t));
+	vm->immediate_count = read_count(vm, b, PQ_MAX_IMMEDIATES);
 
 	vm->immediates = arena_push_array(vm->arena, PQ_Value, vm->immediate_count);
 
@@ -48,19 +126,17 @@ static void read_immediates(PQ_VM* vm, const PQ_CompiledBlob* b)
 			case VALUE_NULL: break;
 			
 			case VALUE_NUMBER:  read_from_blob(vm, b, &v.n, sizeof(float)); break; 
-			case VALUE_BOOLEAN: read_from_blob(vm, b, &v.b, sizeof(bool)); break; 
+			case VALUE_BOOLEAN: v.b = read_bool(vm, b); break;
 
 			case VALUE_STRING:
 			{
-				uint16_t start = vm->bp;
-				uint16_t end = start;
+				v.s = read_string(vm, b);
 
-				while (b->buffer[vm->bp++])
+				// string immediates keep their quotes, which pq_value_as_string() strips
+				if (!vm->halt && v.s.length < 2)
 				{
-					end++;
+					VM_ERROR("Invalid string in program");
 				}
-
-				v.s = str_copy_c_str_from_to(vm->arena, (char*)b->buffer, start, end);
 			} break;
 
 			default: VM_ERROR("Invalid value type");
@@ -72,7 +148,7 @@ static void read_immediates(PQ_VM* vm, const PQ_CompiledBlob* b)
 
 static void read_procedures(PQ_VM* vm, const PQ_CompiledBlob* b)
 {
-	read_from_blob(vm, b, &vm->proc_info_count, sizeof(uint16_t));
+	vm->proc_info_count = read_count(vm, b, PQ_MAX_PROCEDURES);
 
 	vm->proc_infos = arena_push_array(vm->arena, PQ_ProcedureInfo, vm->proc_info_count);
 
@@ -80,22 +156,14 @@ static void read_procedures(PQ_VM* vm, const PQ_CompiledBlob* b)
 	{
 		PQ_ProcedureInfo pi = {};
 
-		read_from_blob(vm, b, &pi.foreign, sizeof(bool));
+		pi.foreign = read_bool(vm, b);
 		read_from_blob(vm, b, &pi.local_count, sizeof(uint16_t));
 		read_from_blob(vm, b, &pi.arg_count, sizeof(uint16_t));
 		read_from_blob(vm, b, &pi.first_inst, sizeof(uint16_t));
 
 		if (pi.foreign)
 		{
-			uint16_t start = vm->bp;
-			uint16_t end = start;
-	
-			while (b->buffer[vm->bp++])
-			{
-				end++;
-			}
-			
-			pi.foreign_name = str_copy_c_str_from_to(vm->arena, (char*)b->buffer, start, end);
+			pi.foreign_name = read_string(vm, b);
 		}
 		
 		vm->proc_infos[i] = pi;
@@ -104,7 +172,7 @@ static void read_procedures(PQ_VM* vm, const PQ_CompiledBlob* b)
 
 static void read_global_count(PQ_VM* vm, const PQ_CompiledBlob* b)
 {
-	read_from_blob(vm, b, &vm->global_count, sizeof(uint16_t));
+	vm->global_count = read_count(vm, b, PQ_MAX_GLOBALS);
 
 	vm->globals = arena_push_array(vm->arena, PQ_Value, vm->global_count);
 
@@ -116,7 +184,7 @@ static void read_global_count(PQ_VM* vm, const PQ_CompiledBlob* b)
 
 static void read_local_count(PQ_VM* vm, const PQ_CompiledBlob* b)
 {
-	read_from_blob(vm, b, &vm->local_count, sizeof(uint16_t));
+	vm->local_count = read_count(vm, b, PQ_MAX_LOCALS);
 
 	for (uint16_t i = 0; i < vm->local_count; i++)
 	{
@@ -126,7 +194,7 @@ static void read_local_count(PQ_VM* vm, const PQ_CompiledBlob* b)
 
 static void read_instructions(PQ_VM* vm, const PQ_CompiledBlob* b)
 {
-	read_from_blob(vm, b, &vm->instruction_count, sizeof(uint16_t));
+	vm->instruction_count = read_count(vm, b, PQ_MAX_INSTRUCTIONS);
 
 	vm->instructions = arena_push_array(vm->arena, PQ_Instruction, vm->instruction_count);
 
@@ -165,22 +233,39 @@ static void read_blob(PQ_VM* vm, const PQ_CompiledBlob* b)
 		VM_ERROR("Stack overflow"); \
 	}
 
+// a call may only pop what it pushed itself: below its stack_base are its caller's values, and taking one
+// lets it leave its own array in the caller's slot, which then dangles once RETURN frees that array
+static uint16_t stack_floor(PQ_VM* vm)
+{
+	return vm->call_frame_count > 0 ? vm->call_frames[vm->call_frame_count - 1].stack_base : 0;
+}
+
 #define VERIFY_STACK_UNDERFLOW() \
-	if (vm->stack_size <= 0) \
+	if (vm->stack_size <= stack_floor(vm)) \
 	{ \
 		VM_ERROR("Stack underflow"); \
 	}
 
-static uint16_t get_local_idx(PQ_VM* vm, uint16_t idx)
+// 32 bits so base + idx cannot wrap around into a caller's locals; callers check it against local_count,
+// which keeps a procedure to its own locals and never lets it see a stale value from an earlier call
+static uint32_t get_local_idx(PQ_VM* vm, uint16_t idx)
 {
 	if (vm->call_frame_count > 0)
 	{
 		const PQ_CallFrame* cf = &vm->call_frames[vm->call_frame_count - 1];
 
-		idx = cf->local_base + idx;
+		return (uint32_t)cf->local_base + idx;
 	}
 
 	return idx;
+}
+
+// An array is freed when the call that made it returns (its depth is that call's frame count). Storing it
+// somewhere that lives longer would leave a dangling array behind, so only stores into a place made at the
+// same depth or deeper are allowed. Globals live forever: depth 0.
+static bool outlives(PQ_Value v, uint16_t depth)
+{
+	return v.type != VALUE_ARRAY || v.a.depth <= depth;
 }
 
 static void CALL(PQ_VM* vm, uint16_t idx)
@@ -197,17 +282,26 @@ static void CALL(PQ_VM* vm, uint16_t idx)
 		VM_ERROR("Call frame overflow");
 	}
 
+	// arg_count and local_count come from the program, so check everything this call adds up front
+	if (vm->local_count + pi->arg_count + (pi->foreign ? 0 : pi->local_count) > PQ_MAX_LOCALS)
+	{
+		VM_ERROR("Local overflow");
+	}
+
+	if (pi->arg_count > vm->stack_size - stack_floor(vm))
+	{
+		VM_ERROR("Stack underflow");
+	}
+
 	PQ_CallFrame* cf = &vm->call_frames[vm->call_frame_count++];
 
 	cf->return_ip = vm->ip + 1;
 	cf->local_base = vm->local_count;
 
-	cf->scratch = scratch_make(vm->arena);
+	// set before the arguments are popped, so the checks below already see this call's floor
+	cf->stack_base = vm->stack_size - pi->arg_count;
 
-	if (vm->local_count >= PQ_MAX_LOCALS)
-	{
-		VM_ERROR("Local overflow");
-	}
+	cf->scratch = scratch_make(vm->arena);
 
 	vm->local_count += pi->arg_count;
 
@@ -218,8 +312,6 @@ static void CALL(PQ_VM* vm, uint16_t idx)
 
 		vm->locals[(vm->local_count - 1) - i] = vm->stack[--vm->stack_size];
 	}
-
-	cf->stack_base = vm->stack_size;
 	
 	if (!pi->foreign)
 	{
@@ -249,6 +341,11 @@ static void CALL(PQ_VM* vm, uint16_t idx)
 		}
 
 		pi->proc(vm);
+
+		if (vm->halt)
+		{
+			return;
+		}
 
 		VERIFY_STACK_UNDERFLOW();
 
@@ -296,41 +393,78 @@ static void LOAD_IMMEDIATE(PQ_VM* vm, uint16_t idx)
 	vm->ip++;
 }
 
+// the element `idx_v` selects in `array`, or nullptr after reporting an error
+static PQ_Value* element(PQ_VM* vm, PQ_Value* array, PQ_Value idx_v)
+{
+	if (array->type != VALUE_ARRAY)
+	{
+		VM_REPORT("Subscript of a value that is not an array");
+
+		return nullptr;
+	}
+
+	if (!pq_value_can_be_number(idx_v))
+	{
+		VM_REPORT("Invalid array subscript");
+
+		return nullptr;
+	}
+
+	float f = pq_value_as_number(idx_v);
+
+	// null is NaN, which indexed element 0 before these checks; keep that
+	if (f != f)
+	{
+		f = 0.0f;
+	}
+
+	// compared as a float: converting an out-of-range float to an int is undefined
+	if (!(f > -1.0f && f < array->a.count))
+	{
+		VM_REPORT("Array index out of bounds");
+
+		return nullptr;
+	}
+
+	return &array->a.elements[(uint16_t)f];
+}
+
 static void LOAD_LOCAL(PQ_VM* vm, uint16_t idx)
 {
-	idx = get_local_idx(vm, idx);
+	uint32_t i = get_local_idx(vm, idx);
 
-	if (idx >= PQ_MAX_LOCALS)
+	if (i >= vm->local_count)
 	{
 		VM_ERROR("Local index out of bounds");
 	}
 
 	VERIFY_STACK_OVERFLOW();
 
-	vm->stack[vm->stack_size++] = vm->locals[idx];
+	vm->stack[vm->stack_size++] = vm->locals[i];
 
 	vm->ip++;
 }
 
 static void STORE_LOCAL(PQ_VM* vm, uint16_t idx)
 {
-	idx = get_local_idx(vm, idx);
+	uint32_t i = get_local_idx(vm, idx);
 
-	if (idx >= PQ_MAX_LOCALS)
+	if (i >= vm->local_count)
 	{
 		VM_ERROR("Local index out of bounds");
 	}
 
 	VERIFY_STACK_UNDERFLOW();
 
-	vm->locals[idx] = vm->stack[--vm->stack_size];
+	// no lifetime check: a local dies with its call, and every array still alive is from this call or an outer one
+	vm->locals[i] = vm->stack[--vm->stack_size];
 
 	vm->ip++;
 }
 
 static void LOAD_GLOBAL(PQ_VM* vm, uint16_t idx)
 {
-	if (idx >= PQ_MAX_GLOBALS)
+	if (idx >= vm->global_count)
 	{	
 		VM_ERROR("Global index out of bounds");
 	}
@@ -344,183 +478,110 @@ static void LOAD_GLOBAL(PQ_VM* vm, uint16_t idx)
 
 static void STORE_GLOBAL(PQ_VM* vm, uint16_t idx)
 {
-	if (idx >= PQ_MAX_GLOBALS)
+	if (idx >= vm->global_count)
 	{
 		VM_ERROR("Global index out of bounds");
 	}
 
 	VERIFY_STACK_UNDERFLOW();
+
+	if (!outlives(vm->stack[vm->stack_size - 1], 0))
+	{
+		VM_ERROR("An array made inside a procedure cannot be kept in a global");
+	}
 
 	vm->globals[idx] = vm->stack[--vm->stack_size];
 
 	vm->ip++;
 }
 
-static void LOAD_LOCAL_SUBSCRIPT(PQ_VM* vm, uint16_t idx)
+static void load_subscript(PQ_VM* vm, PQ_Value* array)
 {
-	idx = get_local_idx(vm, idx);
-
-	if (idx >= PQ_MAX_LOCALS)
-	{
-		VM_ERROR("Local index out of bounds");
-	}
-
 	VERIFY_STACK_UNDERFLOW();
 
-	PQ_Value idx_v = vm->stack[--vm->stack_size];
+	PQ_Value* e = element(vm, array, vm->stack[--vm->stack_size]);
 
-	if (!pq_value_can_be_number(idx_v))
+	if (!e)
 	{
-		VM_ERROR("Invalid array subscript");
-	}
-
-	PQ_Value* array = &vm->locals[idx];
-
-	int32_t sub_idx = (int32_t)pq_value_as_number(idx_v);
-
-	if (sub_idx >= array->a.count)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-	else if (sub_idx < 0)
-	{
-		VM_ERROR("Array index out of bounds");
+		return;
 	}
 
 	VERIFY_STACK_OVERFLOW();
 
-	vm->stack[vm->stack_size++] = array->a.elements[sub_idx];
+	vm->stack[vm->stack_size++] = *e;
 
 	vm->ip++;
+}
+
+static void store_subscript(PQ_VM* vm, PQ_Value* array)
+{
+	VERIFY_STACK_UNDERFLOW();
+
+	PQ_Value idx_v = vm->stack[--vm->stack_size];
+
+	VERIFY_STACK_UNDERFLOW();
+
+	PQ_Value v = vm->stack[--vm->stack_size];
+
+	PQ_Value* e = element(vm, array, idx_v);
+
+	if (!e)
+	{
+		return;
+	}
+
+	if (!outlives(v, array->a.depth))
+	{
+		VM_ERROR("An array cannot be kept in an array that lives longer");
+	}
+
+	*e = v;
+
+	vm->ip++;
+}
+
+static void LOAD_LOCAL_SUBSCRIPT(PQ_VM* vm, uint16_t idx)
+{
+	uint32_t i = get_local_idx(vm, idx);
+
+	if (i >= vm->local_count)
+	{
+		VM_ERROR("Local index out of bounds");
+	}
+
+	load_subscript(vm, &vm->locals[i]);
 }
 
 static void STORE_LOCAL_SUBSCRIPT(PQ_VM* vm, uint16_t idx)
 {
-	idx = get_local_idx(vm, idx);
+	uint32_t i = get_local_idx(vm, idx);
 
-	if (idx >= PQ_MAX_LOCALS)
+	if (i >= vm->local_count)
 	{
 		VM_ERROR("Local index out of bounds");
 	}
 
-	VERIFY_STACK_UNDERFLOW();
-
-	PQ_Value idx_v = vm->stack[--vm->stack_size];
-
-	if (!pq_value_can_be_number(idx_v))
-	{
-		VM_ERROR("Invalid array subscript");
-	}
-
-	VERIFY_STACK_UNDERFLOW();
-
-	PQ_Value v = vm->stack[--vm->stack_size];
-
-	PQ_Value* array = &vm->locals[idx];
-
-	if (array->type != VALUE_ARRAY)
-	{
-		VM_ERROR("Invalid local type");
-	}
-
-	int32_t sub_idx = (int32_t)pq_value_as_number(idx_v);
-
-	if (sub_idx >= array->a.count)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-	else if (sub_idx < 0)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-
-	array->a.elements[sub_idx] = v;
-
-	vm->ip++;
+	store_subscript(vm, &vm->locals[i]);
 }
 
 static void LOAD_GLOBAL_SUBSCRIPT(PQ_VM* vm, uint16_t idx)
 {
-	if (idx >= PQ_MAX_GLOBALS)
+	if (idx >= vm->global_count)
 	{
 		VM_ERROR("Global index out of bounds");
 	}
 
-	VERIFY_STACK_UNDERFLOW();
-
-	PQ_Value idx_v = vm->stack[--vm->stack_size];
-
-	if (!pq_value_can_be_number(idx_v))
-	{
-		VM_ERROR("Invalid array subscript");
-	}
-
-	PQ_Value* array = &vm->globals[idx];
-
-	if (array->type != VALUE_ARRAY)
-	{
-		VM_ERROR("Invalid global type");
-	}
-
-	int32_t sub_idx = (int32_t)pq_value_as_number(idx_v);
-
-	if (sub_idx >= array->a.count)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-	else if (sub_idx < 0)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-
-	VERIFY_STACK_OVERFLOW();
-
-	vm->stack[vm->stack_size++] = array->a.elements[sub_idx];
-
-	vm->ip++;
+	load_subscript(vm, &vm->globals[idx]);
 }
 
 static void STORE_GLOBAL_SUBSCRIPT(PQ_VM* vm, uint16_t idx)
 {
-	if (idx >= PQ_MAX_GLOBALS)
+	if (idx >= vm->global_count)
 	{
 		VM_ERROR("Global index out of bounds");
 	}
 
-	VERIFY_STACK_UNDERFLOW();
-
-	PQ_Value idx_v = vm->stack[--vm->stack_size];
-
-	if (!pq_value_can_be_number(idx_v))
-	{
-		VM_ERROR("Invalid array subscript");
-	}
-
-	VERIFY_STACK_UNDERFLOW();
-
-	PQ_Value v = vm->stack[--vm->stack_size];
-
-	PQ_Value* array = &vm->globals[idx];
-
-	if (array->type != VALUE_ARRAY)
-	{
-		VM_ERROR("Invalid global type");
-	}
-
-	int32_t sub_idx = (int32_t)pq_value_as_number(idx_v);
-
-	if (sub_idx >= array->a.count)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-	else if (sub_idx < 0)
-	{
-		VM_ERROR("Array index out of bounds");
-	}
-
-	array->a.elements[sub_idx] = v;
-
-	vm->ip++;
+	store_subscript(vm, &vm->globals[idx]);
 }
 
 static void JUMP(PQ_VM* vm, uint16_t to)
@@ -559,12 +620,15 @@ static void LOAD_NULL(PQ_VM* vm)
 //       do this at the moment.
 static void LOAD_ARRAY(PQ_VM* vm, uint16_t size)
 {
-	if (vm->arena->offset + (size * sizeof(PQ_Value)) > vm->arena->capacity)
+	// leaves room for alignment and for the temporary strings print() and text() make afterwards
+	if (vm->arena->offset + alignof(PQ_Value) + size * sizeof(PQ_Value) + PQ_MAX_BLOB_SIZE >= vm->arena->capacity)
 	{
 		VM_ERROR("Out of memory");
 	}
 
 	PQ_Value array = pq_value_array(vm->arena, size);
+
+	array.a.depth = vm->call_frame_count;
 	
 	VERIFY_STACK_OVERFLOW();
 
@@ -684,14 +748,17 @@ static void HALT(PQ_VM* vm)
 
 void pq_vm_init(PQ_VM* vm, Arena* arena, const PQ_CompiledBlob* b, PQ_VMErrorFn error)
 {
-	if (b->size > PQ_MAX_BLOB_SIZE)
-	{
-		VM_ERROR("Provided blob is too big");
-	}
+	// zero counts even if loading stops early, so nothing that runs afterwards walks a half-made table
+	*vm = (PQ_VM){};
 
 	vm->arena = arena;
 
 	vm->error = error;
+
+	if (b->size > PQ_MAX_BLOB_SIZE)
+	{
+		VM_ERROR("Provided blob is too big");
+	}
 
 	vm->call_frames = arena_push_array(arena, PQ_CallFrame, PQ_MAX_CALL_FRAMES);
 	vm->stack = arena_push_array(arena, PQ_Value, PQ_MAX_STACK_SIZE);
@@ -699,16 +766,22 @@ void pq_vm_init(PQ_VM* vm, Arena* arena, const PQ_CompiledBlob* b, PQ_VMErrorFn 
 
 	vm->bp = 0;
 
+	// a load error leaves halt set, so a refused program never runs
 	read_blob(vm, b);
-
-	vm->halt = false;
 }
 
 bool pq_execute(PQ_VM* vm)
 {
+	if (vm->halt)
+	{
+		return false;
+	}
+
 	if (vm->ip >= vm->instruction_count)
 	{
-		VM_ERROR("Instruction pointer out of bounds");
+		VM_REPORT("Instruction pointer out of bounds");
+
+		return false;
 	}
 
 	PQ_Instruction it = vm->instructions[vm->ip];
@@ -751,24 +824,45 @@ bool pq_execute(PQ_VM* vm)
 		case INST_RETURN:                 RETURN(vm); break;
 		case INST_HALT:                   HALT(vm); break;
 
-		default: VM_ERROR("Illegal instruction %d", it.type);
+		default: VM_REPORT("Illegal instruction %d", it.type); break;
 	}
 
 	return !vm->halt;
 }
 
+// the helpers below are for native procedures: a program that declares a native with the wrong
+// argument count must not let it read or write outside the VM's tables
+
 PQ_Value pq_vm_get_local(PQ_VM* vm, uint16_t idx)
 {
-	return vm->locals[get_local_idx(vm, idx)];
+	uint32_t i = get_local_idx(vm, idx);
+
+	if (i >= vm->local_count)
+	{
+		VM_REPORT("Local index out of bounds");
+
+		return pq_value_null();
+	}
+
+	return vm->locals[i];
 }
 
 PQ_Value pq_vm_pop(PQ_VM* vm)
 {
+	if (vm->stack_size <= stack_floor(vm))
+	{
+		VM_REPORT("Stack underflow");
+
+		return pq_value_null();
+	}
+
 	return vm->stack[--vm->stack_size];
 }
 
 void pq_vm_push(PQ_VM* vm, PQ_Value v)
 {
+	VERIFY_STACK_OVERFLOW();
+
 	vm->stack[vm->stack_size++] = v;
 }
 

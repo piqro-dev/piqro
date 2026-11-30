@@ -102,7 +102,7 @@ onmessage = async function(e) {
 
 		if (Atomics.load(memory, shouldStopPtr)) {	
 			Atomics.store(memory, shouldStopPtr, false);
-			wasm.instance.exports.compile_and_run({ source: msg.source, length: msg.source.length });
+			wasm.instance.exports.compile_and_run({ source: msg.source, length: encoder.encode(msg.source).length });
 			Atomics.store(memory, shouldStopPtr, true);
 		}
 	}
@@ -118,6 +118,6 @@ onmessage = async function(e) {
 	}
 
 	if (msg.type == 'compileAndExport') {
-		wasm.instance.exports.compile_and_export({ source: msg.source, length: msg.source.length });
+		wasm.instance.exports.compile_and_export({ source: msg.source, length: encoder.encode(msg.source).length });
 	}
 }
