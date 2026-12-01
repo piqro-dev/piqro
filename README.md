@@ -64,3 +64,12 @@ The hardware target uses the [Raspberry Pi Pico SDK](https://github.com/raspberr
 - [qrcodegen](https://www.nayuki.io/page/qr-code-generator-library)
 - [zbar.wasm](https://github.com/mchehab/zbar)
 - [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk)
+
+## License
+The piqro copyright holders license all original piqro material, including the
+source code, documentation, and hardware designs, under the GNU General Public
+License, version 3. This grant covers every revision of this repository, including
+commits and releases published before the [LICENSE](LICENSE) file was added.
+
+Bundled third-party material is subject to its own license terms, including
+third-party material that appears only in older revisions.
